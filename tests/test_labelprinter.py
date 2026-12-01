@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import socket
 import ssl
@@ -99,6 +100,8 @@ class LabelTests(unittest.TestCase):
                             '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
             server = labelprinter.TLSServer(('127.0.0.1', 0), labelprinter.Handler)
             server.handshake_timeout = 0.1
+            server.token = 't' * 32
+            server.spooler = Mock()
             server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.tls.load_cert_chain(cert, key)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -113,7 +116,7 @@ class LabelTests(unittest.TestCase):
                 context = ssl.create_default_context(cafile=str(cert))
                 with self.assertRaises(urllib.error.HTTPError) as response:
                     urllib.request.urlopen('https://127.0.0.1:%d/' % server.server_port, context=context, timeout=2)
-                self.assertEqual(response.exception.code, 501)
+                self.assertEqual(response.exception.code, 403)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -164,6 +167,67 @@ class LabelTests(unittest.TestCase):
             self.assertEqual(spooler.print(key, pdf())['state'], 'unknown')
             self.assertEqual(spooler.print(key, pdf())['state'], 'unknown')
             submit.assert_called_once()
+
+    def test_receipt_lookup_reports_state_without_reprinting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            submit = Mock(return_value=42)
+            spooler = labelprinter.Spooler(Path(directory), submit)
+            key = '11111111-1111-4111-8111-111111111111'
+            self.assertIsNone(spooler.lookup(key))
+            spooler.print(key, pdf())
+            self.assertEqual(spooler.lookup(key), {'state': 'submitted', 'job_id': 42})
+            submit.assert_called_once()
+            with self.assertRaises(ValueError):
+                spooler.lookup('not-a-key')
+
+    def test_http_receipt_lookup_and_health(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spooler = labelprinter.Spooler(Path(directory), Mock(return_value=7))
+            key = '11111111-1111-4111-8111-111111111111'
+            spooler.print(key, pdf())
+            server = labelprinter.HTTPServer(('127.0.0.1', 0), labelprinter.Handler)
+            server.token = 't' * 32
+            server.spooler = spooler
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            original_which = labelprinter.shutil.which
+            labelprinter.shutil.which = lambda _: '/usr/bin/lp'
+            try:
+                base = 'http://127.0.0.1:%d' % server.server_port
+                with urllib.request.urlopen(base + '/healthz', timeout=2) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.load(response), {'status': 'ok'})
+                with self.assertRaises(urllib.error.HTTPError) as unauthorized:
+                    urllib.request.urlopen(base + '/jobs/' + key, timeout=2)
+                self.assertEqual(unauthorized.exception.code, 403)
+                request = urllib.request.Request(
+                    base + '/jobs/' + key,
+                    headers={'Authorization': 'Bearer ' + server.token},
+                )
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    self.assertEqual(json.load(response), {'state': 'submitted', 'job_id': 7})
+                request = urllib.request.Request(
+                    base + '/jobs/22222222-2222-4222-8222-222222222222',
+                    headers={'Authorization': 'Bearer ' + server.token},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as missing:
+                    urllib.request.urlopen(request, timeout=2)
+                self.assertEqual(missing.exception.code, 404)
+            finally:
+                labelprinter.shutil.which = original_which
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_health_reports_a_missing_cups_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spooler = labelprinter.Spooler(Path(directory), Mock())
+            original_which = labelprinter.shutil.which
+            labelprinter.shutil.which = lambda _: None
+            try:
+                self.assertEqual(spooler.healthy(), (False, 'lp'))
+            finally:
+                labelprinter.shutil.which = original_which
 
     def test_cups_submit_uses_the_configured_queue(self):
         config = labelprinter.Config(queue="Zebra_ZT411", media="Label100x150", job_prefix="lp-")

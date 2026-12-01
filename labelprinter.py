@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import resource
+import shutil
 import sqlite3
 import ssl
 import subprocess
@@ -99,7 +100,8 @@ def _normalize_pdf(data):
         reader = PdfReader(io.BytesIO(data), strict=True)
         if reader.is_encrypted or len(reader.pages) != 1:
             raise ValueError("Exactly one unencrypted label is required")
-        page = reader.pages[0]
+        source = PdfWriter(clone_from=reader)
+        page = source.pages[0]
         page.transfer_rotation_to_content()
         width, height = float(page.mediabox.width), float(page.mediabox.height)
         if not (30 <= min(width, height) * 25.4 / 72 and max(width, height) * 25.4 / 72 <= 160):
@@ -164,12 +166,31 @@ class Spooler:
     def __init__(self, directory, submit):
         self.directory = directory
         self.submit = submit
-        self.db = sqlite3.connect(Path(directory) / "receipts.sqlite3")
+        self.db = sqlite3.connect(Path(directory) / "receipts.sqlite3", check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, digest TEXT NOT NULL, state TEXT NOT NULL, job_id INTEGER NOT NULL DEFAULT 0)")
         self.db.execute("UPDATE receipts SET state='unknown' WHERE state='submitting'")
         self.db.commit()
+
+    def lookup(self, key):
+        """Return the stored receipt for one key, or None when it is unknown."""
+        if not KEY.fullmatch(key):
+            raise ValueError("Invalid print request ID")
+        row = self.db.execute("SELECT state,job_id FROM receipts WHERE id=?", (key,)).fetchone()
+        if row is None:
+            return None
+        return {"state": row[0], "job_id": row[1]}
+
+    def healthy(self):
+        """Report whether the receipt database and the CUPS client are usable."""
+        try:
+            self.db.execute("SELECT 1").fetchone()
+        except sqlite3.Error:
+            return False, "database"
+        if shutil.which("lp") is None:
+            return False, "lp"
+        return True, ""
 
     def print(self, key, data):
         """Print one document for an idempotency key and return its state."""
@@ -226,6 +247,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(encoded)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            healthy, reason = self.server.spooler.healthy()
+            if healthy:
+                return self.reply(200, {"status": "ok"})
+            return self.reply(503, {"status": "unavailable", "reason": reason})
+        if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + self.server.token):
+            return self.reply(403, {"error": "unauthorized"})
+        key = self.path.removeprefix("/jobs/")
+        if not self.path.startswith("/jobs/") or not KEY.fullmatch(key):
+            return self.reply(404, {"error": "not found"})
+        try:
+            result = self.server.spooler.lookup(key)
+        except ValueError:
+            return self.reply(404, {"error": "not found"})
+        if result is None:
+            return self.reply(404, {"error": "not found"})
+        self.reply(200, result)
 
     def do_POST(self):
         if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + self.server.token):

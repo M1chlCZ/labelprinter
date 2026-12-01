@@ -1,16 +1,17 @@
 # labelprinter
 
-An authenticated, idempotent label printing bridge for CUPS hosts.
+A small HTTPS service that accepts shipping-label PDFs and hands them to a
+local CUPS queue. It is built for CUPS hosts and adds authentication and
+idempotency to the print path.
 
-A small HTTPS service accepts shipping-label PDFs and hands them to a local
-CUPS queue. Every request carries an idempotency key, so a client retry can
-never print the same label twice, and an interrupted submission is reported
-as `unknown` instead of being retried. CUPS owns the printer; this bridge
-only validates, normalizes and delivers the document.
+Every request carries an idempotency key. A client retry cannot print the same
+label twice, and an interrupted submission is reported as `unknown` instead of
+being retried. CUPS owns the printer; the bridge only validates, normalizes and
+delivers the document.
 
-Typical use: a warehouse or ERP system prints labels on a printer that sits
-on a private network, without exposing the printer or giving the caller
-access to the print host.
+A warehouse or ERP system can use it to print labels on a printer that sits on
+a private network, without exposing the printer or giving the caller access to
+the print host.
 
 ## How it works
 
@@ -72,6 +73,8 @@ localhost; add your LAN to `IPAddressAllow` to accept remote clients.
 | Request | Response |
 | --- | --- |
 | `POST /jobs/{uuid}` with a label PDF | `200 {"state": "submitted", "job_id": 42}` |
+| `GET /jobs/{uuid}` | `200` with the stored receipt, or `404` when the key is unknown |
+| `GET /healthz` | `200 {"status": "ok"}`, or `503` when the receipt database or `lp` is unavailable |
 | Replay of the same key and document | `200` with the stored receipt |
 | Same key, different document | `422` |
 | Missing or wrong bearer token | `403` |
@@ -81,6 +84,11 @@ localhost; add your LAN to `IPAddressAllow` to accept remote clients.
 
 States: `submitted` (CUPS accepted the job) and `unknown` (the outcome
 across the CUPS boundary is unknown; never retried automatically).
+
+A client that times out before it receives the response can read the receipt
+with `GET /jobs/{uuid}` instead of submitting the label again. The health
+endpoint needs no token and returns no secrets; use it for systemd or
+container readiness probes.
 
 ## The PC43t filter bundle
 
@@ -94,12 +102,14 @@ Install a queue with:
 sudo lpadmin -p PC43t -P pc43.ppd -v usb://... -E
 ```
 
-The filter needs `poppler-utils` and `netpbm` at run time. `pbmtodp.c` is
+The filter needs `poppler-utils` and `netpbm` at runtime. `pbmtodp.c` is
 third-party software; see THIRD_PARTY_NOTICES.md.
 
 ## Security notes
 
 - The server never logs request bodies, tokens or labels.
+- The receipt lookup returns only the state and the CUPS job ID, never the
+  document digest or the label content.
 - Document parsing runs in a child process with `RLIMIT_AS`, `RLIMIT_CPU`
   and `RLIMIT_FSIZE` limits, applied on a best-effort basis where the
   platform cannot enforce them.
