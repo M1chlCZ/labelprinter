@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "labelprinter"
-version = "0.1.0"
+version = "0.2.0"
 description = "Authenticated idempotent label printing bridge: TLS PDF in, CUPS queue out."
 readme = "README.md"
 license = "MIT"
